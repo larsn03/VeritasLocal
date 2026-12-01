@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Alle bekannten Modell-, API- und Such-Domains strikt ueber HTTPS -->
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="true">huggingface.co</domain>
+        <domain includeSubdomains="true">hf.co</domain>
+        <domain includeSubdomains="true">github.com</domain>
+        <domain includeSubdomains="true">githubusercontent.com</domain>
+        <domain includeSubdomains="true">wikipedia.org</domain>
+        <domain includeSubdomains="true">arxiv.org</domain>
+        <domain includeSubdomains="true">duckduckgo.com</domain>
+        <domain includeSubdomains="true">bing.com</domain>
+        <domain includeSubdomains="true">startpage.com</domain>
+        <domain includeSubdomains="true">mojeek.com</domain>
+        <domain includeSubdomains="true">seznam.cz</domain>
+        <domain includeSubdomains="true">naver.com</domain>
+        <domain includeSubdomains="true">mwmbl.org</domain>
+        <domain includeSubdomains="true">marginalia.nu</domain>
+        <!-- Literaturverzeichnisse (OpenAlex bekommt den eigenen Schluessel) und Google Scholar.
+             doi.org bewusst nicht: alte Nachweise verlinken http://dx.doi.org, das nur ohne HTTPS-Pflicht weiterleitet. -->
+        <domain includeSubdomains="true">openalex.org</domain>
+        <domain includeSubdomains="true">semanticscholar.org</domain>
+        <domain includeSubdomains="true">crossref.org</domain>
+        <domain includeSubdomains="false">scholar.google.com</domain>
+    </domain-config>
+    <!-- Lokale Heimnetz-Server (Ollama, LM Studio, SearXNG) bleiben ueber HTTP erreichbar;
+         OkHttp verhindert fuer Downloads/RemoteLlm automatisch HTTPS->HTTP-Downgrades. -->
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>
