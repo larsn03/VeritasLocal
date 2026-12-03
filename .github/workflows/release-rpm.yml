@@ -1,0 +1,288 @@
+# This fork is the RPM distribution of VeritasLocal: it publishes only the
+# Fedora / RHEL package. Upstream (regard2462/VeritasLocal) builds the apk, msi,
+# deb, zip and tar.gz himself and ships them from his own repository; the rpm is
+# the one format he does not offer, and it is the only artifact published here.
+#
+# Nothing upstream is edited to get the package. Everything this fork adds is a
+# new file, so `git merge upstream/main` stays clean:
+#
+#   .github/workflows/release-rpm.yml   builds the rpm and publishes the release
+#   docs/rpm-release.md                 install, publish and update notes
+#
+# The one packaging setting that has to differ from upstream —
+# nativeDistributions.targetFormats in desktop/build.gradle.kts — is rewritten
+# inside the runner and never committed, the way the upstream Tauri fork passes
+# `--config tauri.rpm.conf.json` instead of editing tauri.conf.json.
+#
+# llama.cpp is not in the git tree (app/src/main/cpp/third_party is gitignored),
+# so the job checks it out and builds it the way the upstream README describes.
+name: Publish RPM release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: rpm-release
+  cancel-in-progress: false
+
+env:
+  # Where the app itself (and its release notes) come from.
+  UPSTREAM_REPOSITORY: regard2462/VeritasLocal
+  # The desktop build needs llama.cpp next to the JNI sources.
+  LLAMA_CPP_REPOSITORY: https://github.com/ggml-org/llama.cpp.git
+  # jpackage installs the app image under /opt/<linux packageName>.
+  INSTALL_DIR: /opt/veritaslocal
+
+jobs:
+  rpm:
+    # Built on Ubuntu because that is what the desktop toolchain here targets:
+    # jpackage writes the rpm with the system rpmbuild, and the payload is the
+    # same app image upstream ships as a deb, only with rpm metadata.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: Check out VeritasLocal
+        uses: actions/checkout@v5
+
+      - name: Read the version to publish
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^val vlVersion = "\(.*\)"$/\1/p' desktop/build.gradle.kts)"
+          test -n "$version" || { echo "no vlVersion in desktop/build.gradle.kts" >&2; exit 1; }
+          # desktop/build.gradle.kts says the two have to match; a half-merged
+          # upstream bump would otherwise ship an rpm whose version belongs to
+          # another build.
+          app_version="$(sed -n 's/^[[:space:]]*versionName = "\(.*\)"$/\1/p' app/build.gradle.kts)"
+          if [ "$version" != "$app_version" ]; then
+            echo "vlVersion ($version) != Android versionName ($app_version)" >&2
+            exit 1
+          fi
+          echo "VL_VERSION=$version" >> "$GITHUB_ENV"
+          echo "publishing v$version"
+
+      - name: Set up the JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.11.1
+
+      - name: Install the packaging and GPU toolchain
+        run: |
+          set -euo pipefail
+          # rpm       → rpmbuild, which jpackage drives for the rpm bundler
+          # glslc + spirv-headers + libvulkan-dev → the Vulkan backend of llama.cpp
+          # cpio/zstd → rpmbuild's payload and compression helpers
+          sudo apt-get update
+          sudo apt-get install --yes \
+            cpio \
+            glslc \
+            libvulkan-dev \
+            rpm \
+            spirv-headers \
+            zstd
+          rpmbuild --version
+          glslc --version | head -1
+          rpm --eval '%{dist}'
+
+      - name: Check out llama.cpp
+        id: llama
+        run: |
+          set -euo pipefail
+          # No submodules: llama.cpp vendors volk in the tree.
+          git clone --depth 1 "$LLAMA_CPP_REPOSITORY" app/src/main/cpp/third_party/llama.cpp
+          echo "sha=$(git -C app/src/main/cpp/third_party/llama.cpp rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the ccache of previous runs
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-llama-${{ steps.llama.outputs.sha }}-${{ runner.image }}
+          restore-keys: ccache-llama-
+
+      - name: Build llama.cpp and the JNI library
+        timeout-minutes: 75
+        run: |
+          set -euo pipefail
+          cmake -S app/src/main/cpp -B build/llama -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=ON \
+            -DLLAMA_CURL=OFF \
+            -DGGML_BACKEND_DL=ON \
+            -DGGML_CPU_ALL_VARIANTS=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_VULKAN=ON
+          # Only the JNI library and what it needs; no llama-cli, no tests.
+          cmake --build build/llama --target veritas_llama -j "$(nproc)"
+
+      - name: Place the native libraries where the desktop module looks
+        run: |
+          set -euo pipefail
+          natdir=desktop/native-libs/linux-x64
+          mkdir -p "$natdir"
+          # BUILD_SHARED_LIBS=ON and GGML_BACKEND_DL=ON produce the runtime set:
+          # libllama, libggml, libggml-base, one libggml-cpu-<variant> per x86-64
+          # instruction set and libggml-vulkan, plus the app's own libveritas_llama.
+          find build/llama \( -name 'libggml*.so*' -o -name 'libllama.so*' -o -name 'libveritas_llama.so*' \) \
+            \( -type f -o -type l \) -exec cp -Lf -- '{}' "$natdir"/ ';'
+          for name in libveritas_llama.so libllama.so libggml.so libggml-base.so libggml-vulkan.so; do
+            test -f "$natdir/$name" || { echo "no $name in the build output" >&2; ls -la "$natdir"; exit 1; }
+          done
+          if ! ls "$natdir"/libggml-cpu-*.so > /dev/null 2>&1; then
+            echo "no CPU backend built — GGML_CPU_ALL_VARIANTS did not take effect" >&2
+            exit 1
+          fi
+          # A symlink to a text file would install and then fail on the user's
+          # machine, so insist on ELF magic in everything that ships.
+          for f in "$natdir"/*.so; do
+            magic="$(head -c 4 "$f" | od -An -tx1 | tr -d ' \n')"
+            if [ "$magic" != "7f454c46" ]; then echo "$f is not an ELF library" >&2; exit 1; fi
+          done
+          ls -la "$natdir"
+          du -sh "$natdir"
+
+      - name: Switch the packaging target to rpm
+        run: |
+          set -euo pipefail
+          # Fork-only, and only inside the runner: upstream asks jpackage for a
+          # deb (Linux) and an msi (Windows); this fork asks for an rpm. TargetFormat
+          # is already imported by the build script.
+          sed -i -E 's/^([[:space:]]*)targetFormats\(.*\)[[:space:]]*$/\1targetFormats(TargetFormat.Rpm)/' \
+            desktop/build.gradle.kts
+          grep -q 'targetFormats(TargetFormat.Rpm)' desktop/build.gradle.kts || {
+            echo "desktop/build.gradle.kts no longer has the targetFormats line — check the patch above" >&2
+            exit 1
+          }
+          if grep -qE 'TargetFormat\.(Deb|Msi)' desktop/build.gradle.kts; then
+            echo "a second installer format is still configured; the release would not be rpm-only" >&2
+            exit 1
+          fi
+          grep -n 'targetFormats' desktop/build.gradle.kts
+
+      - name: Build the RPM
+        timeout-minutes: 45
+        run: |
+          set -euo pipefail
+          # :app is configured only to keep Gradle from downloading an Android
+          # SDK and an NDK for a task that belongs to the desktop module alone.
+          gradle --configure-on-demand --stacktrace :desktop:packageRpm
+
+      - name: Check the package
+        id: check
+        run: |
+          set -euo pipefail
+          rpm_path="$(find desktop/build/compose/binaries/main/rpm -type f -name '*.rpm' -print -quit)"
+          test -n "$rpm_path" || { echo "no rpm produced" >&2; exit 1; }
+          rpm -qpi "$rpm_path"
+          echo "--- requires ---"
+          rpm -qpR "$rpm_path"
+          echo "--- payload ---"
+          files="$(rpm -qpl "$rpm_path")"
+          # The same app image upstream ships inside its deb; if one of these is
+          # gone, the installed app does not start.
+          for want in \
+            "$INSTALL_DIR/bin/VeritasLocal" \
+            "$INSTALL_DIR/lib/app/VeritasLocal.cfg" \
+            "$INSTALL_DIR/lib/app/libskiko-linux-x64.so" \
+            "$INSTALL_DIR/lib/runtime/bin/java" \
+            "$INSTALL_DIR/lib/veritaslocal-VeritasLocal.desktop" \
+            "$INSTALL_DIR/lib/app/resources/libveritas_llama.so" \
+            "$INSTALL_DIR/lib/app/resources/libllama.so" \
+            "$INSTALL_DIR/lib/app/resources/libggml.so" \
+            "$INSTALL_DIR/lib/app/resources/libggml-base.so" \
+            "$INSTALL_DIR/lib/app/resources/libggml-vulkan.so"
+          do
+            grep -Fxq "$want" <<<"$files" || { echo "package has no $want" >&2; exit 1; }
+          done
+          grep -E "^$INSTALL_DIR/lib/app/resources/libggml-cpu-.*\.so$" <<<"$files" > /dev/null || {
+            echo "package has no llama.cpp CPU backend" >&2
+            exit 1
+          }
+          echo "package has $(wc -l <<<"$files") files, $(du -h "$rpm_path" | cut -f1) downloaded"
+          echo "rpm_path=$rpm_path" >> "$GITHUB_OUTPUT"
+
+      - name: Check that Fedora can resolve the package
+        run: |
+          set -euo pipefail
+          # jpackage turns the libraries the app image needs into rpm requires.
+          # A clean Fedora has to resolve every one of them, otherwise dnf on the
+          # user's machine fails on a package that installs fine on Ubuntu.
+          rpm_path="${{ steps.check.outputs.rpm_path }}"
+          name="$(basename "$rpm_path")"
+          cp "$rpm_path" "$GITHUB_WORKSPACE/$name"
+          # --assumeno plans the transaction and then aborts it, which dnf reports
+          # as a failure; only "Problem:" in its output means the requires are bad.
+          docker run --rm --volume "$GITHUB_WORKSPACE:/w:ro" fedora:latest \
+            bash -euo pipefail -c "
+              dnf --assumeno --setopt=install_weak_deps=False install '/w/$name' > /tmp/dnf.log 2>&1 || true
+              if grep -qi 'Problem:' /tmp/dnf.log; then
+                echo 'requires of the rpm are not resolvable on a clean Fedora:' >&2
+                tail -20 /tmp/dnf.log >&2
+                exit 1
+              fi
+              if ! grep -q 'Transaction Summary' /tmp/dnf.log; then
+                echo 'dnf did not plan a transaction for the rpm' >&2
+                tail -20 /tmp/dnf.log >&2
+                exit 1
+              fi
+              sed -n '/Transaction Summary/,/Total size/p' /tmp/dnf.log
+            "
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$VL_VERSION"
+          tag="v$version"
+          rpm_path="${{ steps.check.outputs.rpm_path }}"
+          versioned="VeritasLocal-$version-linux-x86_64.rpm"
+          latest="VeritasLocal-latest-linux-x86_64.rpm"
+          cp "$rpm_path" "$versioned"
+          cp "$rpm_path" "$latest"
+
+          notes="$(mktemp)"
+          {
+            echo "RPM build of VeritasLocal \`$version\` for Fedora / RHEL (\`dnf\`)."
+            echo
+            echo '```bash'
+            echo "sudo dnf install \"https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}/${versioned}\""
+            echo '```'
+            echo
+            echo "Start it from the application menu, or with \`$INSTALL_DIR/bin/VeritasLocal\`."
+            echo "The package carries its own Java runtime and llama.cpp built for every"
+            echo "x86-64 instruction set (plus the Vulkan backend), so it does not need a"
+            echo "CPU or a graphics card newer than this machine. Models are downloaded on"
+            echo "first start; reading scanned pages needs \`sudo dnf install tesseract\`."
+            echo
+            echo "This fork only packages the app — the app itself is"
+            echo "[${UPSTREAM_REPOSITORY}](https://github.com/${UPSTREAM_REPOSITORY}), where the"
+            echo "apk, msi, deb and tar.gz builds come from. \`dnf\` is what updates the package."
+            echo
+            upstream_body="$(gh release view "$tag" --repo "$UPSTREAM_REPOSITORY" --json body --jq .body 2>/dev/null || true)"
+            if [ -n "$upstream_body" ]; then
+              echo "## Release notes (${UPSTREAM_REPOSITORY})"
+              echo
+              echo "$upstream_body"
+            fi
+          } > "$notes"
+
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" \
+              --title "VeritasLocal $version (RPM)" \
+              --notes-file "$notes" \
+              --target "$GITHUB_SHA"
+          fi
+          gh release upload "$tag" "$versioned" "$latest" --clobber
+          # A prerelease is never served as "latest", and a re-run of this
+          # workflow must not leave a draft behind.
+          gh release edit "$tag" --draft=false --latest --prerelease=false
+          gh release view "$tag" --json tagName,assets \
+            --jq '"\(.tagName): \([.assets[].name] | join(", "))"'
