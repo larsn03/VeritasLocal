@@ -327,6 +327,24 @@ jobs:
             echo "CPU or a graphics card newer than this machine. Models are downloaded on"
             echo "first start; reading scanned pages needs \`sudo dnf install tesseract\`."
             echo
+            # Written by the Fedora install step: the libraries the payload links
+            # against, each with the dnf package that provides it. An rpm from
+            # jpackage cannot declare them (it has no rpm equivalent of
+            # dpkg-shlibdeps, and Compose cannot pass --linux-package-deps), so the
+            # notes say it in words instead — and stay true when the list changes.
+            if [ -s "$RUNNER_TEMP/missing.txt" ]; then
+              pkgs="$(sed -n 's/.* provided by //p' "$RUNNER_TEMP/missing.txt" | sort -u | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
+              if [ -n "$pkgs" ]; then
+                echo "The app links against X11, OpenGL and Vulkan libraries that a jpackage rpm"
+                echo "cannot declare as requirements. A Fedora with a desktop already has them; a"
+                echo "minimal install needs:"
+                echo
+                echo '```bash'
+                echo "sudo dnf install $pkgs"
+                echo '```'
+                echo
+              fi
+            fi
             echo "This fork only packages the app — the app itself is"
             echo "[${UPSTREAM_REPOSITORY}](https://github.com/${UPSTREAM_REPOSITORY}), where the"
             echo "apk, msi, deb and tar.gz builds come from. \`dnf\` is what updates the package."
@@ -334,6 +352,8 @@ jobs:
             upstream_body="$(gh release view "$tag" --repo "$UPSTREAM_REPOSITORY" --json body --jq .body 2>/dev/null || true)"
             if [ -n "$upstream_body" ]; then
               echo "## Release notes (${UPSTREAM_REPOSITORY})"
+              echo
+              echo "The downloads listed below are his; the only file attached here is the rpm."
               echo
               echo "$upstream_body"
             fi
