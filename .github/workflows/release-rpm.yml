@@ -148,7 +148,7 @@ jobs:
           ls -la "$natdir"
           du -sh "$natdir"
 
-      - name: Switch the packaging target to rpm
+      - name: Switch the packaging to rpm only
         run: |
           set -euo pipefail
           # Fork-only, and only inside the runner: upstream asks jpackage for a
@@ -164,7 +164,23 @@ jobs:
             echo "a second installer format is still configured; the release would not be rpm-only" >&2
             exit 1
           fi
-          grep -n 'targetFormats' desktop/build.gradle.kts
+
+          # jpackage writes "License: Unknown" into the rpm unless it is told the
+          # license type; Compose exposes that as linux.rpmLicenseType. The string is
+          # read from upstream's copyright line, so the tag follows the author instead
+          # of being invented here.
+          license="$(sed -n 's/^[[:space:]]*copyright = "\(.*\)"$/\1/p' desktop/build.gradle.kts | head -1)"
+          test -n "$license" || {
+            echo "no copyright line in desktop/build.gradle.kts to name the license" >&2
+            exit 1
+          }
+          sed -i "s|^\([[:space:]]*\)packageName = \"veritaslocal\"$|\1packageName = \"veritaslocal\"\n\1rpmLicenseType = \"$license\"|" \
+            desktop/build.gradle.kts
+          if [ "$(grep -c rpmLicenseType desktop/build.gradle.kts || true)" != "1" ]; then
+            echo "the license type was not added to the linux block exactly once" >&2
+            exit 1
+          fi
+          grep -n -E 'targetFormats|rpmLicenseType' desktop/build.gradle.kts
 
       - name: Build the RPM
         timeout-minutes: 45
@@ -185,55 +201,104 @@ jobs:
           rpm -qpR "$rpm_path"
           echo "--- payload ---"
           files="$(rpm -qpl "$rpm_path")"
-          # The same app image upstream ships inside its deb; if one of these is
-          # gone, the installed app does not start.
+          launcher="$(grep -E '/bin/VeritasLocal$' <<<"$files" | head -1)"
+          if [ -z "$launcher" ]; then
+            echo "the package has no launcher" >&2
+            rpm -qpl "$rpm_path" | head -40 >&2
+            exit 1
+          fi
+          prefix="${launcher%/bin/VeritasLocal}"
+          # docs/rpm-release.md and the release notes name this path.
+          if [ "$prefix" != "$INSTALL_DIR" ]; then
+            echo "the app installs to $prefix, not to $INSTALL_DIR" >&2
+            exit 1
+          fi
+          # The same app image upstream ships inside its deb; without one of these
+          # the installed app does not start. The runtime is checked by what it does
+          # hold: jpackage jlinks it with --strip-native-commands, so there is no
+          # bin/java in it — the launcher in bin/ is what runs the JVM.
           for want in \
-            "$INSTALL_DIR/bin/VeritasLocal" \
-            "$INSTALL_DIR/lib/app/VeritasLocal.cfg" \
-            "$INSTALL_DIR/lib/app/libskiko-linux-x64.so" \
-            "$INSTALL_DIR/lib/runtime/bin/java" \
-            "$INSTALL_DIR/lib/veritaslocal-VeritasLocal.desktop" \
-            "$INSTALL_DIR/lib/app/resources/libveritas_llama.so" \
-            "$INSTALL_DIR/lib/app/resources/libllama.so" \
-            "$INSTALL_DIR/lib/app/resources/libggml.so" \
-            "$INSTALL_DIR/lib/app/resources/libggml-base.so" \
-            "$INSTALL_DIR/lib/app/resources/libggml-vulkan.so"
+            lib/libapplauncher.so \
+            lib/app/VeritasLocal.cfg \
+            lib/app/libskiko-linux-x64.so \
+            lib/app/resources/libveritas_llama.so \
+            lib/app/resources/libllama.so \
+            lib/app/resources/libggml.so \
+            lib/app/resources/libggml-base.so \
+            lib/app/resources/libggml-vulkan.so \
+            lib/runtime/release \
+            lib/runtime/lib/server/libjvm.so \
+            lib/veritaslocal-VeritasLocal.desktop
           do
-            grep -Fxq "$want" <<<"$files" || { echo "package has no $want" >&2; exit 1; }
+            grep -Fxq "$prefix/$want" <<<"$files" || { echo "package has no $want" >&2; exit 1; }
           done
-          grep -E "^$INSTALL_DIR/lib/app/resources/libggml-cpu-.*\.so$" <<<"$files" > /dev/null || {
+          backends="$(grep -cE "^$prefix/lib/app/resources/libggml-cpu-.*\.so$" <<<"$files" || true)"
+          if [ "$backends" -lt 1 ]; then
             echo "package has no llama.cpp CPU backend" >&2
             exit 1
-          }
-          echo "package has $(wc -l <<<"$files") files, $(du -h "$rpm_path" | cut -f1) downloaded"
+          fi
+          license="$(rpm -qp --qf '%{License}\n' "$rpm_path")"
+          if [ "$license" = "Unknown" ] || [ -z "$license" ]; then
+            echo "the rpm names no license ($license)" >&2
+            exit 1
+          fi
+          echo "package: $(du -h "$rpm_path" | cut -f1) on disk, $(wc -l <<<"$files") files, $backends llama.cpp CPU backends, license $license"
           echo "rpm_path=$rpm_path" >> "$GITHUB_OUTPUT"
 
-      - name: Check that Fedora can resolve the package
+      - name: Install the package on a clean Fedora
         run: |
           set -euo pipefail
-          # jpackage turns the libraries the app image needs into rpm requires.
-          # A clean Fedora has to resolve every one of them, otherwise dnf on the
-          # user's machine fails on a package that installs fine on Ubuntu.
+          # The deb upstream builds gets its Depends from dpkg-shlibdeps; the rpm
+          # bundler has no equivalent, so jpackage only requires /bin/sh and whatever
+          # the menu scriptlet needs. Installing the package in a bare Fedora is what
+          # shows whether that is enough, and which libraries the user still has to
+          # bring — the answer goes into docs/rpm-release.md and the release notes.
           rpm_path="${{ steps.check.outputs.rpm_path }}"
           name="$(basename "$rpm_path")"
           cp "$rpm_path" "$GITHUB_WORKSPACE/$name"
-          # --assumeno plans the transaction and then aborts it, which dnf reports
-          # as a failure; only "Problem:" in its output means the requires are bad.
-          docker run --rm --volume "$GITHUB_WORKSPACE:/w:ro" fedora:latest \
-            bash -euo pipefail -c "
-              dnf --assumeno --setopt=install_weak_deps=False install '/w/$name' > /tmp/dnf.log 2>&1 || true
-              if grep -qi 'Problem:' /tmp/dnf.log; then
-                echo 'requires of the rpm are not resolvable on a clean Fedora:' >&2
-                tail -20 /tmp/dnf.log >&2
+          # RUNNER_TEMP goes along as a writable mount so the container can hand
+          # the missing-library list back to the job summary.
+          docker run --rm --volume "$GITHUB_WORKSPACE:/w:ro" --volume "$RUNNER_TEMP:/o" \
+            --env "RPM_NAME=$name" fedora:latest bash -euo pipefail -c '
+              dnf -y --setopt=install_weak_deps=False install "/w/$RPM_NAME" > /tmp/dnf.log 2>&1 || {
+                echo "dnf on a clean Fedora could not install the package:" >&2
+                tail -25 /tmp/dnf.log >&2
                 exit 1
-              fi
-              if ! grep -q 'Transaction Summary' /tmp/dnf.log; then
-                echo 'dnf did not plan a transaction for the rpm' >&2
-                tail -20 /tmp/dnf.log >&2
+              }
+              rpm -q veritaslocal
+              test -x /opt/veritaslocal/bin/VeritasLocal || {
+                echo "the launcher is not there (or not executable) after install" >&2
                 exit 1
+              }
+              if ! ls /usr/share/applications/*eritas*.desktop > /dev/null 2>&1; then
+                echo "warning: no menu entry was installed" >&2
               fi
-              sed -n '/Transaction Summary/,/Total size/p' /tmp/dnf.log
-            "
+              missing=$(ldd \
+                  /opt/veritaslocal/lib/app/libskiko-linux-x64.so \
+                  /opt/veritaslocal/lib/app/resources/libveritas_llama.so \
+                  /opt/veritaslocal/lib/app/resources/libggml-vulkan.so \
+                  /opt/veritaslocal/lib/runtime/lib/server/libjvm.so 2> /dev/null |
+                grep "not found" | sed "s/ => not found//; s/^ *//" | sort -u || true)
+              echo "--- what a minimal Fedora still lacks ---"
+              if [ -z "$missing" ]; then
+                echo "nothing: every library the app links against is already installed"
+              else
+                for lib in $missing; do
+                  pkg=$(dnf repoquery --setopt=optional_metadata_types=filelists \
+                        --whatprovides "$lib" --qf "%{name}\n" 2> /dev/null | head -1 || true)
+                  echo "$lib ${pkg:+provided by $pkg}"
+                done | tee /o/missing.txt
+              fi
+            '
+          if [ -s "$RUNNER_TEMP/missing.txt" ]; then
+            {
+              echo "### Libraries a minimal Fedora does not ship"
+              echo "A desktop image has these already; this is what a bare fedora:latest lacked."
+              echo '```'
+              cat "$RUNNER_TEMP/missing.txt"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Publish the release
         env:
