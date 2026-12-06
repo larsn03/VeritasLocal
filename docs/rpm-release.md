@@ -109,21 +109,28 @@ Wayland and X11 do not hand an X11 application the scale factor of the display
 the way a Wayland client is told; the desktop keeps it in `Xft.dpi`, and AWT
 lays Compose out at whatever `sun.java2d.uiScale` says at the moment the toolkit
 initialises. The app sets neither, so on a display scaled to 200 % the whole UI
-draws at half size — text at 8 px instead of 16 px, and a window that is 1000 px
-wide where 2000 px were meant. Measured on a Fedora laptop (GNOME on Wayland,
-X screen 2880×1920, `Xft.dpi: 192`):
+draws at half size — text at 8 px instead of 16 px, and a window 1000 px wide
+where 1000 dp were meant. Measured on a Fedora laptop (GNOME on Wayland, X screen
+2880×1920, `Xft.dpi: 192`) with the settings sheet open:
 
-| how the app starts | window it creates for `DpSize(1000.dp, 860.dp)` | ink height of a small label |
-| --- | --- | --- |
-| as shipped (v1.9.2) | 1000×824 px | 8 px |
-| `JAVA_TOOL_OPTIONS=-Dsun.java2d.uiScale=2` | 2000×1684 px | — |
-| this build | 2000×1684 px | 16 px |
+| how the app starts | canvas it creates | the sheet, which is 640 dp wide | text ink |
+| --- | --- | --- | --- |
+| as shipped (v1.9.2) | 1000×824 px for `DpSize(1000.dp, 860.dp)` | 640 px | 8 px |
+| `JAVA_TOOL_OPTIONS=-Dskiko.linux.autodpi=true` | 1000×824 px | — | — |
+| `JAVA_TOOL_OPTIONS=-Dsun.java2d.uiScale=2` | 2000×1684 px | — | — |
+| v1.9.2-1 | 2880×1782 px, maximized | 1280 px | 16 px |
 
-The window column is the size of the `sun-awt-X11-XCanvasPeer` window the app
-creates, so it is the layout rather than a screenshot; the label column is the
-trimmed ink height of the same text in the two captures, which is where the
-complaint came from — a settings sheet that fills the window covers the whole
-screen when the window is 2880 dp wide.
+The canvas column is the size of the `sun-awt-X11-XCanvasPeer` window the app
+creates, so it is the layout rather than a screenshot; the sheet and ink columns
+are edge and trim measurements of the two captures at the same row of the same
+panel. Every element scales by exactly the display factor: 1280 px where it was
+640 px, 16 px of ink where it was 8 — and a sheet that fills the window, which is
+what made the screen unusable in the shipped build, then takes half of it.
+
+The canvas of the last row is not 2000×1684 px because this laptop's work area is
+960 dp tall and the window asks for 860 dp plus decorations: at 200 % the window
+manager clamps it to the screen, and 2880×1782 px is 1440×891 dp. On a display
+where 1000×860 dp does fit, the same build measures 2000×1720 px.
 
 skiko already carries the helper that reads the factor off the display:
 `Setup.init(..., autoLinuxDpi = true)` sets `sun.java2d.uiScale` from `Xft.dpi`
