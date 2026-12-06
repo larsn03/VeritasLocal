@@ -9,10 +9,13 @@
 #   .github/workflows/release-rpm.yml   builds the rpm and publishes the release
 #   docs/rpm-release.md                 install, publish and update notes
 #
-# The one packaging setting that has to differ from upstream —
-# nativeDistributions.targetFormats in desktop/build.gradle.kts — is rewritten
-# inside the runner and never committed, the way the upstream Tauri fork passes
-# `--config tauri.rpm.conf.json` instead of editing tauri.conf.json.
+# The two things that have to differ from upstream in the built artifact —
+# nativeDistributions.targetFormats plus rpmLicenseType in desktop/build.gradle.kts,
+# and the display scale factor in Main.kt — are rewritten inside the runner and
+# never committed, the way the upstream Tauri fork passes
+# `--config tauri.rpm.conf.json` instead of editing tauri.conf.json. Both patches
+# stop the build with a reason when upstream's file no longer looks like this, so
+# a merged upstream bump cannot quietly drop one of them.
 #
 # llama.cpp is not in the git tree (app/src/main/cpp/third_party is gitignored),
 # so the job checks it out and builds it the way the upstream README describes.
@@ -20,6 +23,15 @@ name: Publish RPM release
 
 on:
   workflow_dispatch:
+    inputs:
+      revision:
+        description: >-
+          Fork revision: "1" publishes v1.9.2 as v1.9.2-1, "2" as v1.9.2-2 and so
+          on; empty keeps upstream's tag. Use it when this fork ships a fix that
+          upstream has not versioned yet — the rpm inside keeps upstream's version
+          number, only this release and its asset name carry the revision.
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -48,6 +60,8 @@ jobs:
         uses: actions/checkout@v5
 
       - name: Read the version to publish
+        env:
+          REVISION: ${{ github.event.inputs.revision }}
         run: |
           set -euo pipefail
           version="$(sed -n 's/^val vlVersion = "\(.*\)"$/\1/p' desktop/build.gradle.kts)"
@@ -60,8 +74,22 @@ jobs:
             echo "vlVersion ($version) != Android versionName ($app_version)" >&2
             exit 1
           fi
+          # A fix that only this fork carries is numbered after a dash, so the release
+          # is called 1.9.2-1 while the rpm inside stays 1.9.2-1.x86_64: that number is
+          # what the app reports and what dnf compares, and it belongs to upstream.
+          revision="${REVISION:-}"
+          if [ -n "$revision" ]; then
+            case "$revision" in *[!0-9]*)
+              echo "revision has to be a number, got '$revision'" >&2
+              exit 1 ;;
+            esac
+            release="$version-$revision"
+          else
+            release="$version"
+          fi
           echo "VL_VERSION=$version" >> "$GITHUB_ENV"
-          echo "publishing v$version"
+          echo "VL_RELEASE=$release" >> "$GITHUB_ENV"
+          echo "publishing v$release (upstream version $version)"
 
       - name: Set up the JDK
         uses: actions/setup-java@v4
@@ -80,6 +108,7 @@ jobs:
           # rpm       → rpmbuild, which jpackage drives for the rpm bundler
           # glslc + spirv-headers + libvulkan-dev → the Vulkan backend of llama.cpp
           # cpio/zstd → rpmbuild's payload and compression helpers
+          # unzip     → reading MainKt back out of the built jar (see "Check the package")
           sudo apt-get update
           sudo apt-get install --yes \
             cpio \
@@ -87,6 +116,7 @@ jobs:
             libvulkan-dev \
             rpm \
             spirv-headers \
+            unzip \
             zstd
           rpmbuild --version
           glslc --version | head -1
@@ -182,6 +212,58 @@ jobs:
           fi
           grep -n -E 'targetFormats|rpmLicenseType' desktop/build.gradle.kts
 
+      - name: Ask the display for its scale factor before the first window
+        run: |
+          set -euo pipefail
+          # Fork-only, and only inside the runner. A Wayland or X11 desktop keeps the
+          # scale factor of the display in Xft.dpi (measured on a 200 % Fedora panel:
+          # Xft.dpi 192 on a 2880x1920 screen), and AWT lays Compose out at whatever
+          # sun.java2d.uiScale says when the toolkit initialises. The shipped app never
+          # sets it, so on such a desktop the UI draws at half the intended size: the
+          # window measures 1000 px instead of 2000 px, text is 16 px instead of 32 px,
+          # and a sheet that fills the window covers the whole screen. skiko ships a
+          # Linux helper that reads the factor off the display; it is opt-in and Compose
+          # does not opt in, so the fork calls it before AWT starts. A factor named on
+          # the command line keeps priority, which is how a user overrides it.
+          # docs/rpm-release.md documents the measurement and the override.
+          python3 - <<'PY'
+          import pathlib, sys
+
+          path = pathlib.Path("desktop/src/main/kotlin/com/veritas/localresearch/desktop/Main.kt")
+          src = path.read_text(encoding="utf-8")
+          if "org.jetbrains.skiko.Setup" in src:
+              sys.exit("Main.kt already asks skiko for the scale factor; this patch is obsolete")
+          anchor = "fun main(args: Array<String>) {\n"
+          if src.count(anchor) != 1:
+              sys.exit("expected the main() line exactly once in Main.kt, found %d" % src.count(anchor))
+          fix = "\n".join([
+              "    // Skalierung: Unter Wayland/X11 steckt der Faktor der Anzeige nur in Xft.dpi,",
+              "    // und AWT kennt ihn erst, wenn die Systemeigenschaft vor dem ersten Fenster",
+              "    // gesetzt wird. skiko liest ihn dort; ein per -Dsun.java2d.uiScale genannter",
+              "    // Wert bleibt vorn.",
+              '    val userScale = System.getProperty("sun.java2d.uiScale")',
+              "    runCatching {",
+              '        val library = Class.forName("org.jetbrains.skiko.Library")',
+              '        library.getMethod("load").invoke(library.getField("INSTANCE").get(null))',
+              '        val setup = Class.forName("org.jetbrains.skiko.Setup")',
+              "        val flag = Boolean::class.javaPrimitiveType",
+              '        setup.getMethod("init", flag, flag, flag, flag, flag)',
+              '            .invoke(setup.getField("INSTANCE").get(null), false, false, false, true, false)',
+              "    }",
+              '    userScale?.let { System.setProperty("sun.java2d.uiScale", it) }',
+              "",
+          ])
+          path.write_text(src.replace(anchor, anchor + fix, 1), encoding="utf-8")
+          PY
+          main_kt=desktop/src/main/kotlin/com/veritas/localresearch/desktop/Main.kt
+          for want in org.jetbrains.skiko.Library org.jetbrains.skiko.Setup sun.java2d.uiScale; do
+            grep -q "$want" "$main_kt" || {
+              echo "Main.kt has no $want after the patch — check the script above" >&2
+              exit 1
+            }
+          done
+          sed -n '/^fun main/,/^    val opts/p' "$main_kt"
+
       - name: Build the RPM
         timeout-minutes: 45
         run: |
@@ -242,6 +324,24 @@ jobs:
             echo "the rpm names no license ($license)" >&2
             exit 1
           fi
+          # The scaling fix reaches the app as a call by class name, so that name has
+          # to show up in the class that ships; otherwise a quiet patch failure would
+          # put the old half-size rendering back into the package.
+          main_class="$(find desktop/build/classes -name MainKt.class -print -quit)"
+          if [ -z "$main_class" ]; then
+            built_jar="$(find desktop/build/libs -name 'desktop-*.jar' -print -quit)"
+            test -n "$built_jar" || {
+              echo "neither MainKt.class nor a desktop jar to check the scaling fix in" >&2
+              exit 1
+            }
+            here="$(mktemp -d)"
+            unzip -qq -d "$here" "$built_jar" com/veritas/localresearch/desktop/MainKt.class
+            main_class="$here/com/veritas/localresearch/desktop/MainKt.class"
+          fi
+          grep -qa org.jetbrains.skiko.Setup "$main_class" || {
+            echo "the shipped MainKt never asks skiko for the scale factor" >&2
+            exit 1
+          }
           echo "package: $(du -h "$rpm_path" | cut -f1) on disk, $(wc -l <<<"$files") files, $backends llama.cpp CPU backends, license $license"
           echo "rpm_path=$rpm_path" >> "$GITHUB_OUTPUT"
 
@@ -306,16 +406,27 @@ jobs:
         run: |
           set -euo pipefail
           version="$VL_VERSION"
-          tag="v$version"
+          release="$VL_RELEASE"
+          tag="v$release"
           rpm_path="${{ steps.check.outputs.rpm_path }}"
-          versioned="VeritasLocal-$version-linux-x86_64.rpm"
+          versioned="VeritasLocal-$release-linux-x86_64.rpm"
           latest="VeritasLocal-latest-linux-x86_64.rpm"
           cp "$rpm_path" "$versioned"
           cp "$rpm_path" "$latest"
 
           notes="$(mktemp)"
           {
-            echo "RPM build of VeritasLocal \`$version\` for Fedora / RHEL (\`dnf\`)."
+            echo "RPM build of VeritasLocal \`$release\` for Fedora / RHEL (\`dnf\`)."
+            echo
+            echo "The package itself is \`$(rpm -qp --qf '%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}' "$rpm_path")\`:"
+            echo "its version number is upstream's; only this release name carries the fork revision."
+            echo
+            echo "This build carries the fork's scaling fix. A Wayland or X11 desktop keeps the"
+            echo "scale factor of the display in Xft.dpi alone and the app did not read it, so on"
+            echo "a scaled display the whole UI drew at half size. The app now asks skiko for the"
+            echo "factor before its first window; measured on a Fedora desktop at 200 %. To set"
+            echo "the factor by hand, start with \`JAVA_TOOL_OPTIONS=-Dsun.java2d.uiScale=1\`"
+            echo "(or 1.25, 1.5, 2); docs/rpm-release.md explains it."
             echo
             echo '```bash'
             echo "sudo dnf install \"https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}/${versioned}\""
@@ -349,7 +460,9 @@ jobs:
             echo "[${UPSTREAM_REPOSITORY}](https://github.com/${UPSTREAM_REPOSITORY}), where the"
             echo "apk, msi, deb and tar.gz builds come from. \`dnf\` is what updates the package."
             echo
-            upstream_body="$(gh release view "$tag" --repo "$UPSTREAM_REPOSITORY" --json body --jq .body 2>/dev/null || true)"
+            # The changelog belongs to the upstream version, whatever this fork numbers
+            # its own release as.
+            upstream_body="$(gh release view "v$version" --repo "$UPSTREAM_REPOSITORY" --json body --jq .body 2>/dev/null || true)"
             if [ -n "$upstream_body" ]; then
               echo "## Release notes (${UPSTREAM_REPOSITORY})"
               echo
@@ -361,7 +474,7 @@ jobs:
 
           if ! gh release view "$tag" >/dev/null 2>&1; then
             gh release create "$tag" \
-              --title "VeritasLocal $version (RPM)" \
+              --title "VeritasLocal $release (RPM)" \
               --notes-file "$notes" \
               --target "$GITHUB_SHA"
           fi

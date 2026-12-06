@@ -18,8 +18,8 @@ Nothing upstream is edited to get the package. Everything here is a new file, so
 | `.github/workflows/release-rpm.yml` | Builds llama.cpp and the app, bundles the rpm, publishes it as a GitHub Release |
 | `docs/rpm-release.md` | This note |
 
-Two settings have to differ from upstream, and both are rewritten **inside the
-runner** and never committed, so the file in this fork's tree stays
+Three things have to differ from upstream, and all three are rewritten
+**inside the runner** and never committed, so the files in this fork's tree stay
 byte-identical to the author's — the same trick as passing a Tauri config
 overlay on the command line instead of editing `tauri.conf.json`:
 
@@ -31,6 +31,11 @@ overlay on the command line instead of editing `tauri.conf.json`:
   from his `copyright` line, so the tag follows him rather than this fork — the
   current package says `AGPL-3.0-or-later`, and the build fails if the tag is
   still `Unknown`.
+- `main()` in `desktop/.../Main.kt` asks the display for its scale factor before
+  it builds its window. This one is app code rather than packaging, and it is
+  the only reason the fork's rpm does not render like upstream's deb on a scaled
+  desktop; “Scaling” below explains the measurement, and it is worth sending
+  upstream as a pull request.
 
 ## Install on Fedora / RHEL
 
@@ -40,7 +45,10 @@ sudo dnf install \
 ```
 
 Start it from the application menu (“VeritasLocal”) or with
-`/opt/veritaslocal/bin/VeritasLocal`.
+`/opt/veritaslocal/bin/VeritasLocal`. The stable name always points at the
+newest build of this fork; the current one is
+`…/releases/download/v1.9.2-1/VeritasLocal-1.9.2-1-linux-x86_64.rpm`, and “Fork
+revisions” below explains that number.
 
 No key import and no `--nogpgcheck` are needed: `dnf` does not check signatures
 of packages named on the command line (`localpkg_gpgcheck` defaults to false).
@@ -95,13 +103,54 @@ Three things to know about the payload:
   the app loads lazily. Install it with `sudo dnf install tesseract` if you want
   to ask questions about images; the package itself does not depend on it.
 
+### Scaling
+
+Wayland and X11 do not hand an X11 application the scale factor of the display
+the way a Wayland client is told; the desktop keeps it in `Xft.dpi`, and AWT
+lays Compose out at whatever `sun.java2d.uiScale` says at the moment the toolkit
+initialises. The app sets neither, so on a display scaled to 200 % the whole UI
+draws at half size — text at 8 px instead of 16 px, and a window that is 1000 px
+wide where 2000 px were meant. Measured on a Fedora laptop (GNOME on Wayland,
+X screen 2880×1920, `Xft.dpi: 192`):
+
+| how the app starts | window it creates for `DpSize(1000.dp, 860.dp)` | ink height of a small label |
+| --- | --- | --- |
+| as shipped (v1.9.2) | 1000×824 px | 8 px |
+| `JAVA_TOOL_OPTIONS=-Dsun.java2d.uiScale=2` | 2000×1684 px | — |
+| this build | 2000×1684 px | 16 px |
+
+The window column is the size of the `sun-awt-X11-XCanvasPeer` window the app
+creates, so it is the layout rather than a screenshot; the label column is the
+trimmed ink height of the same text in the two captures, which is where the
+complaint came from — a settings sheet that fills the window covers the whole
+screen when the window is 2880 dp wide.
+
+skiko already carries the helper that reads the factor off the display:
+`Setup.init(..., autoLinuxDpi = true)` sets `sun.java2d.uiScale` from `Xft.dpi`
+(here it computes 2.0). It is opt-in and Compose does not opt in — passing
+`-Dskiko.linux.autodpi=true` to the shipped app changes nothing at all — so the
+fork's Main.kt patch loads skiko, calls that helper before AWT starts, and puts
+back a factor that was named on the command line. Every element scales by
+exactly the display factor with it.
+
+To set the factor by hand, start the app with
+
+```bash
+JAVA_TOOL_OPTIONS=-Dsun.java2d.uiScale=1 /opt/veritaslocal/bin/VeritasLocal   # 1, 1.25, 1.5, 2
+```
+
+That value wins over the display's, which is also the escape hatch if a future
+desktop reports a factor the app should not use. (`JAVA_TOOL_OPTIONS` is what
+was tested; the jpackage launcher's own `<APP>_JAVA_OPTIONS` variable had no
+effect on this build.)
+
 ### What the package does not pull in
 
 `rpm -qpR` on the published file answers `/bin/sh` and `xdg-utils`, and nothing
 else:
 
 ```bash
-rpm -qpR VeritasLocal-1.9.2-linux-x86_64.rpm
+rpm -qpR VeritasLocal-1.9.2-1-linux-x86_64.rpm
 ```
 
 Upstream's deb has a long `Depends:` line because `dpkg-shlibdeps` writes one for
@@ -138,47 +187,64 @@ Fedora package and not an Ubuntu one. The job
    README names, plus `GGML_NATIVE=OFF`,
 3. copies the resulting libraries into `desktop/native-libs/linux-x64` and
    refuses to continue if a backend is missing or is not an ELF library,
-4. switches the target format to rpm, adds the license type, and runs
+4. switches the target format to rpm, adds the license type, and adds the
+   display-scale call to `Main.kt` — all three inside the runner, then runs
    `gradle :desktop:packageRpm`,
 5. checks the payload against the layout of upstream's deb — the launcher, the
    `.cfg`, Skia, `libveritas_llama`, `libllama`, `libggml`, `libggml-base`, the
    Vulkan backend, at least one CPU backend, the jlink runtime and the desktop
-   entry — and refuses a package that still says `License: Unknown`,
+   entry — refuses a package that still says `License: Unknown`, and refuses a
+   `MainKt` that never mentions the skiko scale helper,
 6. installs the package inside `fedora:latest`, so the `%post` menu scriptlet and
    every require have to work on a real Fedora, and reports the libraries that
    install left unresolved (see “What the package does not pull in”), and
-7. creates or updates the `v<version>` release with
+7. creates or updates the release named after the version — plus the revision if
+   one was given (see “Fork revisions” below) — with
 
 ```
-VeritasLocal-<version>-linux-x86_64.rpm    the package
+VeritasLocal-<version>-linux-x86_64.rpm    the package (…-1.9.2-1-… with a revision)
 VeritasLocal-latest-linux-x86_64.rpm       same file, stable name for …/releases/latest/download/
 ```
 
-The release notes are copied from the same tag in `UPSTREAM_REPOSITORY`
-(editable at the top of the workflow), so the fork's release carries the
-original author's changelog plus the install line, the license and the list of
-libraries a minimal Fedora still needs — the last one generated by the job, not
-written by hand.
+The release notes take the changelog of the same version from
+`UPSTREAM_REPOSITORY` (editable at the top of the workflow), so the fork's
+release carries the original author's notes plus the install line, the license,
+what this fork changed on top, and the list of libraries a minimal Fedora still
+needs — the last one generated by the job, not written by hand.
 
 jpackage names the file `veritaslocal-<version>-1.x86_64.rpm`; the workflow
 renames it to the `VeritasLocal-…-linux-x86_64.rpm` shape upstream uses.
 
+### Fork revisions
+
+A fork-only fix that upstream has not versioned gets its number after a dash:
+**Run workflow** takes a `revision` input, and `1` on version 1.9.2 publishes the
+release `v1.9.2-1` with the asset `VeritasLocal-1.9.2-1-linux-x86_64.rpm`, while
+the package inside stays `veritaslocal-1.9.2-1.x86_64` — the version number is
+the author's, and inventing a higher one here would put this fork ahead of the
+upstream tag it merges next. The job still takes the changelog from upstream's
+`v1.9.2`, and it marks the new release as the latest one explicitly, because a
+tag with a dash sorts *before* `v1.9.2` on GitHub.
+
+The 1.9.2-1 release is the scaling fix described above.
+
 ### Republishing the same version
 
-A fork-only fix (a packaging or shell change that does not touch upstream's
-version) still ships as the same `veritaslocal-<version>-1`: the version is the
-version the author released, and inventing a higher one here would put this fork
-ahead of the upstream tag it merges next. The workflow re-uploads its assets
-over the existing `v<version>` release, so move the tag to the new commit first,
-otherwise the release keeps pointing at the old build:
+Without a revision, a fork-only fix ships as the same `veritaslocal-<version>-1`
+rpm and the workflow re-uploads its assets over the existing `v<version>`
+release. Move the tag to the new commit first, otherwise the release keeps
+pointing at the old build:
 
 ```bash
 git tag -f "v$(sed -n 's/^val vlVersion = "\(.*\)"$/\1/p' desktop/build.gradle.kts)"
 git push -f origin "v$(sed -n 's/^val vlVersion = "\(.*\)"$/\1/p' desktop/build.gradle.kts)"
 ```
 
-The installed NEVRA does not change, so `dnf install` on the same file says the
-package is already installed; an over-the-top update is
+That is how the first 1.9.2 rpm was moved onto its fixed workflow. With a
+revision the tag is new, so nothing has to be moved.
+
+Either way the installed NEVRA does not change, so `dnf install` on the same
+file says the package is already installed; an over-the-top update is
 `sudo dnf reinstall ./veritaslocal-<version>-1.x86_64.rpm`.
 
 ## Pulling the original author's patches
@@ -192,8 +258,10 @@ git push origin main
 Then run **Publish RPM release** again. The version and the app come along with
 his commit; the only thing to watch is that he keeps `vlVersion` and the Android
 `versionName` in step (the workflow checks it), and that
-`desktop/build.gradle.kts` still has the `targetFormats` line the workflow
-patches.
+`desktop/build.gradle.kts` still has the `targetFormats` line and
+`Main.kt` still has the `fun main(args: Array<String>) {` line the workflow
+patches by name. If he fixes the scaling himself, the patch step says so and
+can be deleted.
 
 ## Building it yourself
 
@@ -229,6 +297,10 @@ git checkout desktop/build.gradle.kts      # the rpm switch is not a commit
 ```
 
 Output: `desktop/build/compose/binaries/main/rpm/`.
+
+A build from a pristine tree is missing the scaling call, so on a scaled display
+it renders at half size; pass `-Dsun.java2d.uiScale=<factor>` (see “Scaling”) or
+apply the Main.kt patch the workflow applies.
 
 On Fedora, CMake's `find_package(Vulkan)` looks for a `libvulkan.so` that the
 distro does not ship; point it at the loader explicitly
